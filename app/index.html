@@ -22,6 +22,14 @@
         </div>
       </div>
       <div class="header-right">
+        <button class="btn btn-ghost session-pill" id="btn-sessions" aria-label="Сесії" title="Перемкнути або створити сесію" style="display:none;">
+          <span class="btn-icon" aria-hidden="true">&#x1F464;</span>
+          <span class="session-pill-label" id="session-pill-label"></span>
+        </button>
+        <label class="match-start-pill" id="match-start-pill" title="Час початку матчу (за часом пристрою). Натисніть, щоб задати час початку">
+          <span class="match-start-lbl">Початок</span>
+          <input type="time" id="match-start-input" class="match-start-input" aria-label="Час початку матчу">
+        </label>
         <button class="btn btn-ghost btn-icon-only" id="btn-theme" aria-label="Змінити тему"
           title="Світла / Темна тема">
           <span class="btn-icon" id="theme-icon">☀️</span>
@@ -83,6 +91,10 @@
           <div class="donut-center" id="donut-center">
             <div class="dc-stage-name" id="dc-stage-name">Підготовка</div>
             <div class="dc-total-time" id="dc-total-time">60:00</div>
+            <div class="dc-match-start" id="dc-match-start" title="Очікуваний час початку матчу">
+              <span class="dc-match-start-lbl">Матч о</span>
+              <span class="dc-match-start-val" id="dc-match-start-val">--:--</span>
+            </div>
             <div class="dc-stage-row">
               <span class="dc-stage-time" id="dc-stage-time">15:00</span>
               <span class="dc-stage-label">в&nbsp;етапі</span>
@@ -167,11 +179,31 @@
 
       <!-- STEP 2: Choose / Start -->
       <div id="step-choose" style="display: none;">
-        <div id="active-sessions-list" style="margin-bottom: 20px; display:flex; flex-direction:column; gap:8px;">
-          <!-- Buttons injected by JS -->
+        <div class="session-user-bar">
+          <span class="session-user-badge">Користувач: <strong id="session-user-name"></strong></span>
+          <button type="button" class="btn-link" id="btn-change-user">Змінити</button>
         </div>
-        <hr style="border:0; border-top:1px solid var(--border); margin-bottom: 20px;">
+        <div id="active-sessions-list" class="active-sessions-list">
+          <!-- Session items injected by JS -->
+        </div>
+        <hr style="border:0; border-top:1px solid var(--border); margin: 14px 0;">
+        <div class="uvf-section">
+          <div class="uvf-section-head">
+            <span class="session-list-heading" id="uvf-heading">Найближчі матчі (UVF)</span>
+            <div class="uvf-actions">
+              <button type="button" class="btn-link" id="btn-uvf-toggle-all" style="display:none;">Показати всі</button>
+              <button type="button" class="btn-link" id="btn-uvf-refresh" title="Оновити список матчів">&#8635; Оновити</button>
+            </div>
+          </div>
+          <div id="uvf-matches-list" class="uvf-matches-list">
+            <!-- UVF matches injected by JS -->
+          </div>
+        </div>
+        <hr style="border:0; border-top:1px solid var(--border); margin: 14px 0;">
+        <input type="text" id="new-session-name" placeholder="Назва нової сесії (напр. Корт 1)" class="session-input"
+          autocomplete="off">
         <button class="btn btn-primary" id="btn-start-session">Створити нову сесію</button>
+        <button class="btn btn-ghost" id="btn-close-modal" style="display:none; margin-top:8px;">Повернутися до поточної сесії</button>
       </div>
     </div>
   </div>

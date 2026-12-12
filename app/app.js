@@ -159,14 +159,18 @@ const C      = 2 * Math.PI * DR;
 const ARC_GAP = 4;
 const CX = 200, CY = 200;
 
-let isRunning       = false;
-let rafId           = null;
-let startTs         = null;   // Date.now()
-let elapsedAtPause  = 0;
-let curStageIdx     = 0;
-let isFinished      = false;
-let sessionName     = null;
+let isRunning          = false;
+let rafId              = null;
+let startTs            = null;   // Date.now()
+let elapsedAtPause     = 0;
+let curStageIdx        = 0;
+let isFinished         = false;
+let scheduledStartTs   = null;   // Target match start epoch ms when > 60 min away
+let currentUser        = null;
+let currentSessionId   = null;
+let currentSessionName = null;
 let lastServerStateStr = "";
+let lastClockMinuteKey = "";
 
 const eid = id => document.getElementById(id);
 let E = {};
@@ -177,6 +181,11 @@ function fmt(sec) {
   return `${String(m).padStart(2,'0')}:${String(s % 60).padStart(2,'0')}`;
 }
 
+function fmtClock(ms) {
+  const d = new Date(ms);
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
+
 function getElapsed() {
   return startTs === null
     ? elapsedAtPause
@@ -185,6 +194,125 @@ function getElapsed() {
 
 function getTotalRemaining() {
   return Math.max(0, TOTAL_SEC - getElapsed());
+}
+
+function getMatchStartMs() {
+  if (scheduledStartTs) return scheduledStartTs;
+  return Date.now() + getTotalRemaining() * 1000;
+}
+
+function updateMatchStartUI(forceStageClockUpdate = false) {
+  const matchStartMs = getMatchStartMs();
+  const clockStr = fmtClock(matchStartMs);
+
+  if (E.dcMatchStartVal) {
+    E.dcMatchStartVal.textContent = clockStr;
+  }
+  if (E.matchStartInput && document.activeElement !== E.matchStartInput) {
+    E.matchStartInput.value = clockStr;
+  }
+
+  const minuteKey = `${Math.floor(matchStartMs / 60000)}`;
+  if (forceStageClockUpdate || minuteKey !== lastClockMinuteKey) {
+    lastClockMinuteKey = minuteKey;
+    document.querySelectorAll('.si-clock').forEach(el => {
+      const startSec = Number(el.dataset.startSec);
+      if (!Number.isNaN(startSec)) {
+        el.textContent = fmtClock(matchStartMs - startSec * 1000);
+      }
+    });
+  }
+}
+
+function setMatchStartTime(hours, minutes) {
+  const now = new Date();
+  const target = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    hours,
+    minutes,
+    0,
+    0
+  );
+  let targetMs = target.getTime();
+  // If more than 5 minutes in the past, assume next day
+  if (targetMs < Date.now() - 5 * 60 * 1000) {
+    targetMs += 24 * 60 * 60 * 1000;
+  }
+
+  const remSec = (targetMs - Date.now()) / 1000;
+  if (rafId) {
+    cancelAnimationFrame(rafId);
+    rafId = null;
+  }
+  E.matchOverlay.classList.remove('visible');
+  E.dcTotalTime.style.color = '';
+
+  if (remSec <= 0) {
+    scheduledStartTs = null;
+    elapsedAtPause = TOTAL_SEC;
+    startTs = null;
+    handleFinish(true);
+    updateMatchStartUI(true);
+    return;
+  }
+
+  if (remSec > TOTAL_SEC) {
+    // More than 60 minutes before match start: wait until 60:00 mark then auto-start
+    scheduledStartTs = targetMs;
+    isFinished = false;
+    isRunning = false;
+    elapsedAtPause = 0;
+    startTs = null;
+    curStageIdx = 0;
+    restoreUI();
+    setStatus('scheduled');
+    updateMatchStartUI(true);
+    saveState();
+    return;
+  }
+
+  // Within the 60-minute warm-up protocol: jump directly to exact remaining time and run
+  scheduledStartTs = null;
+  isFinished = false;
+  elapsedAtPause = TOTAL_SEC - remSec;
+  startTs = Date.now();
+  isRunning = true;
+  restoreUI();
+  setStatus('running');
+  updateMatchStartUI(true);
+  saveState();
+  rafId = requestAnimationFrame(tick);
+}
+
+function checkClockTick() {
+  if (scheduledStartTs) {
+    const remSec = (scheduledStartTs - Date.now()) / 1000;
+    if (remSec <= TOTAL_SEC) {
+      const targetMs = scheduledStartTs;
+      scheduledStartTs = null;
+      if (remSec <= 0) {
+        elapsedAtPause = TOTAL_SEC;
+        startTs = null;
+        handleFinish(true);
+      } else {
+        isFinished = false;
+        elapsedAtPause = TOTAL_SEC - remSec;
+        startTs = Date.now();
+        isRunning = true;
+        restoreUI();
+        setStatus('running');
+        saveState();
+        if (!rafId) rafId = requestAnimationFrame(tick);
+      }
+      updateMatchStartUI(true);
+      return;
+    }
+  }
+  if (!isRunning) {
+    updateMatchStartUI(false);
+  }
 }
 
 function findStageIdx(T) {
@@ -433,13 +561,16 @@ function renderList(fromIdx) {
       ? `<button class="si-start" data-stage-idx="${fromIdx + i}" title="Запустити таймер з цього етапу" aria-label="Запустити таймер з етапу ${idLabel}">&#9654;</button>`
       : '';
     
+    const matchStartMs = getMatchStartMs();
+    const stageClock = fmtClock(matchStartMs - stage.startSec * 1000);
+
     div.innerHTML = `
       <div class="si-indicator"></div>
       <div class="si-num">${idLabel}</div>
       <div class="si-bar" style="background:${stage.color}"></div>
       <div class="si-body">
         <div class="si-name">${stage.description || 'Дії'}</div>
-        <div class="si-meta">Старт: ${fmt(stage.startSec)}&nbsp;&nbsp;·&nbsp;&nbsp;Тривалість: ${stage.duration > 0 ? fmt(stage.duration) : '—'}</div>
+        <div class="si-meta">Старт: ${fmt(stage.startSec)} (<span class="si-clock" data-start-sec="${stage.startSec}">${stageClock}</span>)&nbsp;&nbsp;·&nbsp;&nbsp;Тривалість: ${stage.duration > 0 ? fmt(stage.duration) : '—'}</div>
       </div>
       <div class="si-dur" id="si-dur-${fromIdx + i}">${stage.duration > 0 ? fmt(stage.duration) : '—'}</div>${startBtn}`;
     list.appendChild(div);
@@ -466,6 +597,7 @@ function tick() {
   updateDonutCenter(T);
   updateDetails(idx, T);
   updateConsumedArc(T);
+  updateMatchStartUI(false);
 
   const stageRem = Math.max(0, T - (STAGES[idx + 1] ? STAGES[idx + 1].startSec : 0));
   const durEl = eid(`si-dur-${idx}`);
@@ -478,56 +610,53 @@ function tick() {
 // ══════════════════════════════════════════════════════
 //  CONTROLS & SERVER STATE SYNC
 // ══════════════════════════════════════════════════════
+function buildStateObj() {
+  return {
+    isRunning,
+    startTs,
+    elapsedAtPause,
+    curStageIdx,
+    isFinished,
+    scheduledStartTs
+  };
+}
+
 async function saveState() {
-  if (!sessionName) return;
-  const state = { isRunning, startTs, elapsedAtPause, curStageIdx, isFinished };
-  
+  if (!currentUser || !currentSessionId) return;
+  const state = buildStateObj();
+
   // Backup to local
-  localStorage.setItem(`vtimer_${sessionName}`, JSON.stringify(state));
-  
+  localStorage.setItem(`vtimer_${currentUser}_${currentSessionId}`, JSON.stringify(state));
+
   // Sync to server
   try {
-    const res = await fetch(`/api/sessions/${sessionName}`, {
+    const res = await fetch(`/api/users/${encodeURIComponent(currentUser)}/sessions/${encodeURIComponent(currentSessionId)}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(state)
+      body: JSON.stringify({ name: currentSessionName, state })
     });
     if (res.ok) {
       lastServerStateStr = JSON.stringify(state);
     }
-  } catch(e) {
+  } catch (e) {
     console.error("Failed to sync to server", e);
   }
 }
 
 async function pollServer() {
-  if (!sessionName) return;
+  if (!currentUser || !currentSessionId) return;
   try {
-    const res = await fetch(`/api/sessions/${sessionName}`);
+    const res = await fetch(`/api/users/${encodeURIComponent(currentUser)}/sessions/${encodeURIComponent(currentSessionId)}`);
     if (!res.ok) return;
-    const state = await res.json();
+    const session = await res.json();
+    const state = session && session.state;
     if (!state) return;
-    
+
     const stateStr = JSON.stringify(state);
     if (stateStr !== lastServerStateStr) {
-      lastServerStateStr = stateStr;
-      
-      isRunning = state.isRunning;
-      startTs = state.startTs;
-      elapsedAtPause = state.elapsedAtPause;
-      curStageIdx = state.curStageIdx;
-      isFinished = state.isFinished;
-      
-      restoreUI();
-      if (isRunning && !rafId) {
-        startTimer(false);
-      } else if (isFinished) {
-        handleFinish(false);
-      } else if (!isRunning && rafId) {
-        pauseTimer(false);
-      }
+      applyState(state);
     }
-  } catch(e) {
+  } catch (e) {
     // network error, continue running locally
   }
 }
@@ -538,6 +667,7 @@ function startFromStage(stageIdx) {
   if (!stage || stage.type !== 'P' || !(stage.donutDur > 0)) return;
 
   resetTimer(false); // clears finished state/overlay and stops any running loop
+  scheduledStartTs = null;
   elapsedAtPause = TOTAL_SEC - stage.startSec;
   startTs = null;
   restoreUI();
@@ -548,31 +678,36 @@ function startTimer(isNewAction = true) {
   if (isFinished) return;
   isRunning = true;
   if (isNewAction) {
+    scheduledStartTs = null;
     startTs = Date.now();
     saveState();
   }
   setStatus('running');
-  rafId = requestAnimationFrame(tick);
+  updateMatchStartUI(true);
+  if (!rafId) rafId = requestAnimationFrame(tick);
 }
 
 function pauseTimer(isNewAction = true) {
   isRunning = false;
   if (isNewAction) {
+    scheduledStartTs = null;
     elapsedAtPause = getElapsed();
     startTs = null;
     saveState();
   }
   if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
-  setStatus('paused');
+  setStatus(scheduledStartTs ? 'scheduled' : 'paused');
+  updateMatchStartUI(true);
 }
 
 function resetTimer(isNewAction = true) {
   pauseTimer(false);
   isFinished = false;
+  scheduledStartTs = null;
   elapsedAtPause = 0;
   startTs = null;
   curStageIdx = 0;
-  
+
   if (isNewAction) saveState();
 
   setStatus('idle');
@@ -585,26 +720,30 @@ function resetTimer(isNewAction = true) {
   renderList(0);
   updateDetails(0, TOTAL_SEC);
   updateDonutCenter(TOTAL_SEC);
+  updateMatchStartUI(true);
 }
 
 function handleFinish(isNewAction = true) {
   isRunning = false;
   isFinished = true;
+  scheduledStartTs = null;
   if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
   setStatus('finished');
   E.dcTotalTime.textContent = '00:00';
   E.dcTotalTime.style.color = '#ff4444';
   E.matchOverlay.classList.add('visible');
-  
+  updateMatchStartUI(true);
+
   if (isNewAction) saveState();
 }
 
 function setStatus(state) {
   const CFG = {
-    idle:     { dot: '',         text: 'Очікування', icon: '&#9654;', lbl: 'Старт' },
-    running:  { dot: 'running',  text: 'Активний',   icon: '&#9646;&#9646;', lbl: 'Пауза' },
-    paused:   { dot: 'paused',   text: 'Пауза',      icon: '&#9654;', lbl: 'Продовжити' },
-    finished: { dot: 'finished', text: 'Матч розпочато', icon: '&#10003;', lbl: 'Завершено' },
+    idle:      { dot: '',         text: 'Очікування',     icon: '&#9654;',        lbl: 'Старт' },
+    scheduled: { dot: 'paused',   text: 'Заплановано',    icon: '&#9654;',        lbl: 'Старт' },
+    running:   { dot: 'running',  text: 'Активний',       icon: '&#9646;&#9646;', lbl: 'Пауза' },
+    paused:    { dot: 'paused',   text: 'Пауза',          icon: '&#9654;',        lbl: 'Продовжити' },
+    finished:  { dot: 'finished', text: 'Матч розпочато', icon: '&#10003;',       lbl: 'Завершено' },
   };
   const c = CFG[state] || CFG.idle;
   E.statusDot.className = `status-dot ${c.dot}`.trim();
@@ -619,41 +758,328 @@ function restoreUI() {
   curStageIdx = idx;
   setArcStates(T);
   renderList(idx);
-  
+
   if (T <= 0) {
     handleFinish(false);
   } else {
+    E.matchOverlay.classList.remove('visible');
+    E.dcTotalTime.style.color = '';
     updateDonutCenter(T);
     updateDetails(idx, T);
     updateConsumedArc(T);
+    updateMatchStartUI(true);
   }
 }
 
 // ══════════════════════════════════════════════════════
 //  SESSIONS & THEME INIT
 // ══════════════════════════════════════════════════════
+function updateSessionPill() {
+  if (!E.btnSessions || !E.sessionPillLabel) return;
+  if (currentUser && currentSessionId) {
+    E.sessionPillLabel.textContent = `${currentUser} · ${currentSessionName || 'Сесія'}`;
+    E.btnSessions.style.display = 'inline-flex';
+  } else {
+    E.btnSessions.style.display = 'none';
+  }
+}
+
+function describeSessionState(state) {
+  if (!state) return 'Нова · 60:00';
+  if (state.isFinished) return 'Завершено · 00:00';
+  if (state.scheduledStartTs) {
+    return `Заплановано · старт о ${fmtClock(state.scheduledStartTs)}`;
+  }
+  const elapsed = state.startTs
+    ? (state.elapsedAtPause || 0) + (Date.now() - state.startTs) / 1000
+    : (state.elapsedAtPause || 0);
+  const rem = Math.max(0, TOTAL_SEC - elapsed);
+  const startClock = fmtClock(Date.now() + rem * 1000);
+  const statusLbl = state.isRunning ? 'Активний' : (elapsed > 0 ? 'Пауза' : 'Очікування');
+  return `${statusLbl} · ${fmt(rem)} (матч о ${startClock})`;
+}
+
+let modalValidatedUser = "";
+let uvfShowAll = false;
+
+async function startSessionFromUvfMatch(match) {
+  if (!modalValidatedUser) return;
+  const modal = eid('session-modal');
+  const rawLabel = `${match.homeTeam} - ${match.guestTeam}`;
+  const sessionLabel = rawLabel.length > 64 ? rawLabel.slice(0, 61) + '...' : rawLabel;
+
+  let createdId = Date.now().toString(36);
+  let createdName = sessionLabel;
+
+  try {
+    const res = await fetch(`/api/users/${encodeURIComponent(modalValidatedUser)}/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: sessionLabel })
+    });
+    if (res.ok) {
+      const created = await res.json();
+      createdId = created.id;
+      createdName = created.name;
+    }
+  } catch (e) {
+    console.error('Failed to create UVF match session on server', e);
+  }
+
+  modal.style.display = 'none';
+  currentUser = modalValidatedUser;
+  currentSessionId = createdId;
+  currentSessionName = createdName;
+  sessionStorage.setItem('activeUser', currentUser);
+  sessionStorage.setItem('activeSessionId', currentSessionId);
+  sessionStorage.setItem('activeSessionName', currentSessionName);
+  updateSessionPill();
+
+  if (match.time && match.time.includes(':')) {
+    const [h, m] = match.time.split(':').map(Number);
+    if (!Number.isNaN(h) && !Number.isNaN(m)) {
+      setMatchStartTime(h, m);
+      return;
+    }
+  }
+  resetTimer(true);
+}
+
+async function loadUvfMatches({ forceRefresh = false, showAll = false } = {}) {
+  const listEl = eid('uvf-matches-list');
+  const toggleBtn = eid('btn-uvf-toggle-all');
+  const headingEl = eid('uvf-heading');
+  if (!listEl) return;
+
+  uvfShowAll = showAll;
+  const nowClock = fmtClock(Date.now());
+  listEl.innerHTML = '<p class="session-empty">Пошук матчів на uvf-web.dataproject.com...</p>';
+
+  try {
+    const params = new URLSearchParams({ after: nowClock });
+    if (showAll) params.set('all', '1');
+    if (forceRefresh) params.set('refresh', '1');
+
+    const res = await fetch(`/api/uvf/matches?${params.toString()}`);
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    const matches = data.matches || [];
+    const totalToday = data.totalToday || 0;
+    const upcomingCount = data.upcomingCount ?? matches.length;
+
+    if (headingEl) {
+      headingEl.textContent = showAll
+        ? `Всі матчі дня (UVF · ${matches.length})`
+        : `Найближчі матчі (після ${nowClock})`;
+    }
+
+    if (toggleBtn) {
+      if (totalToday > upcomingCount) {
+        toggleBtn.style.display = 'inline';
+        toggleBtn.textContent = showAll
+          ? `Тільки майбутні (${upcomingCount})`
+          : `Показати всі (${totalToday})`;
+      } else {
+        toggleBtn.style.display = 'none';
+      }
+    }
+
+    listEl.innerHTML = '';
+    if (!matches.length) {
+      listEl.innerHTML = `<p class="session-empty">Немає запланованих матчів після ${escapeHtml(nowClock)}.</p>`;
+      return;
+    }
+
+    matches.forEach(match => {
+      const card = document.createElement('div');
+      card.className = 'uvf-match-card';
+      card.setAttribute('role', 'button');
+      card.setAttribute('tabindex', '0');
+      card.title = 'Натисніть, щоб створити сесію для цього матчу';
+
+      const extLink = match.matchUrl
+        ? `<a class="uvf-match-link" href="${escapeHtml(match.matchUrl)}" target="_blank" rel="noopener noreferrer" title="Відкрити статистику матчу на UVF">Інфо &#8599;</a>`
+        : '';
+      const refRow = match.referees
+        ? `<div class="uvf-match-refs">Судді: ${escapeHtml(match.referees)}</div>`
+        : '';
+
+      card.innerHTML = `
+        <div class="uvf-match-top">
+          <span class="uvf-match-time">${escapeHtml(match.time || '--:--')}</span>
+          <span class="uvf-match-comp">${escapeHtml(match.competition || '')}</span>
+          ${extLink}
+        </div>
+        <div class="uvf-match-teams">${escapeHtml(match.homeTeam)} <span class="uvf-vs">vs</span> ${escapeHtml(match.guestTeam)}</div>
+        ${refRow}
+      `;
+
+      const linkEl = card.querySelector('.uvf-match-link');
+      if (linkEl) {
+        linkEl.addEventListener('click', e => e.stopPropagation());
+      }
+
+      card.addEventListener('click', () => startSessionFromUvfMatch(match));
+      card.addEventListener('keydown', e => {
+        if (e.key === 'Enter' || e.key === ' ') {
+          e.preventDefault();
+          startSessionFromUvfMatch(match);
+        }
+      });
+
+      listEl.appendChild(card);
+    });
+  } catch (e) {
+    listEl.innerHTML = '<p class="session-empty" style="color:#ff4444;">Не вдалося завантажити матчі з UVF.</p>';
+  }
+}
+
+async function refreshUserSessions(username) {
+  const listCont = eid('active-sessions-list');
+  const modal = eid('session-modal');
+  const btnCloseModal = eid('btn-close-modal');
+
+  listCont.innerHTML = '<p class="session-empty">Завантаження сесій...</p>';
+
+  try {
+    const res = await fetch(`/api/users/${encodeURIComponent(username)}/sessions`);
+    if (!res.ok) throw new Error('Failed to load sessions');
+    const sessionsList = await res.json();
+
+    listCont.innerHTML = '';
+    if (!sessionsList.length) {
+      listCont.innerHTML = '<p class="session-empty">Немає активних сесій для вашого користувача.</p>';
+      return;
+    }
+
+    const heading = document.createElement('p');
+    heading.className = 'session-list-heading';
+    heading.textContent = `Активні сесії (${sessionsList.length}):`;
+    listCont.appendChild(heading);
+
+    sessionsList.forEach(sess => {
+      const isCurrent = username === currentUser && sess.id === currentSessionId;
+      const row = document.createElement('div');
+      row.className = `session-item${isCurrent ? ' session-item-current' : ''}`;
+
+      const joinBtn = document.createElement('button');
+      joinBtn.type = 'button';
+      joinBtn.className = 'session-item-main';
+      joinBtn.innerHTML = `
+        <span class="session-item-title">${escapeHtml(sess.name)}${isCurrent ? ' <span class="session-current-tag">поточна</span>' : ''}</span>
+        <span class="session-item-meta">${escapeHtml(describeSessionState(sess.state))}</span>
+      `;
+      joinBtn.addEventListener('click', () => {
+        selectSession(username, sess.id, sess.name, false);
+        modal.style.display = 'none';
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'session-item-del';
+      delBtn.title = 'Видалити сесію';
+      delBtn.setAttribute('aria-label', `Видалити сесію ${sess.name}`);
+      delBtn.textContent = '✕';
+      delBtn.addEventListener('click', async e => {
+        e.stopPropagation();
+        try {
+          await fetch(`/api/users/${encodeURIComponent(username)}/sessions/${encodeURIComponent(sess.id)}`, {
+            method: 'DELETE'
+          });
+          localStorage.removeItem(`vtimer_${username}_${sess.id}`);
+          if (isCurrent) {
+            currentSessionId = null;
+            currentSessionName = null;
+            sessionStorage.removeItem('activeSessionId');
+            sessionStorage.removeItem('activeSessionName');
+            updateSessionPill();
+            if (btnCloseModal) btnCloseModal.style.display = 'none';
+          }
+          refreshUserSessions(username);
+        } catch (err) {
+          console.error('Failed to delete session', err);
+        }
+      });
+
+      row.appendChild(joinBtn);
+      row.appendChild(delBtn);
+      listCont.appendChild(row);
+    });
+  } catch (e) {
+    listCont.innerHTML = '<p class="session-empty" style="color:#ff4444;">Помилка підключення до сервера (тільки локальний режим).</p>';
+  }
+}
+
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+}
+
+function openSessionChooser(username) {
+  const modal = eid('session-modal');
+  const stepAuth = eid('step-auth');
+  const stepChoose = eid('step-choose');
+  const userNameEl = eid('session-user-name');
+  const newNameInput = eid('new-session-name');
+  const btnCloseModal = eid('btn-close-modal');
+
+  modalValidatedUser = username;
+  if (userNameEl) userNameEl.textContent = username;
+  if (newNameInput) newNameInput.value = '';
+  if (btnCloseModal) {
+    btnCloseModal.style.display = (currentUser && currentSessionId) ? 'inline-flex' : 'none';
+  }
+
+  stepAuth.style.display = 'none';
+  stepChoose.style.display = 'block';
+  modal.style.display = 'flex';
+  refreshUserSessions(username);
+  loadUvfMatches({ forceRefresh: false, showAll: false });
+}
+
+function selectSession(username, sessionId, sessionLabel, forceReset) {
+  currentUser = username;
+  currentSessionId = sessionId;
+  currentSessionName = sessionLabel;
+  sessionStorage.setItem('activeUser', username);
+  sessionStorage.setItem('activeSessionId', sessionId);
+  sessionStorage.setItem('activeSessionName', sessionLabel);
+  updateSessionPill();
+  loadSession(username, sessionId, forceReset);
+}
+
 async function initSession() {
   const modal = eid('session-modal');
   const input = eid('session-input');
   const btnValidate = eid('btn-validate');
   const btnStart = eid('btn-start-session');
+  const btnChangeUser = eid('btn-change-user');
+  const btnCloseModal = eid('btn-close-modal');
+  const newNameInput = eid('new-session-name');
   const err = eid('session-error');
-  const listCont = eid('active-sessions-list');
   const stepAuth = eid('step-auth');
   const stepChoose = eid('step-choose');
-  
-  const activeSession = sessionStorage.getItem('activeSessionName');
-  if (activeSession) {
-    modal.style.display = 'none';
-    loadSession(activeSession, false);
-    return;
-  }
 
-  let validatedName = "";
+  const savedUser = sessionStorage.getItem('activeUser');
+  const savedSessionId = sessionStorage.getItem('activeSessionId');
+  const savedSessionName = sessionStorage.getItem('activeSessionName');
+
+  if (savedUser && savedSessionId) {
+    modal.style.display = 'none';
+    selectSession(savedUser, savedSessionId, savedSessionName || savedUser, false);
+  }
 
   btnValidate.addEventListener('click', async () => {
     const name = input.value.trim().toLowerCase();
-    
+    if (!name) {
+      err.textContent = 'Введіть ім\'я користувача.';
+      err.style.display = 'block';
+      return;
+    }
+
     // Secure server-side authentication
     try {
       const authRes = await fetch('/api/auth', {
@@ -662,7 +1088,7 @@ async function initSession() {
         body: JSON.stringify({ username: name })
       });
       const authData = await authRes.json();
-      
+
       if (!authData.valid) {
         err.textContent = 'Помилка: Користувач не знайдений у списку дозволених.';
         err.style.display = 'block';
@@ -673,39 +1099,9 @@ async function initSession() {
       err.style.display = 'block';
       return;
     }
-    
-    validatedName = name;
+
     err.style.display = 'none';
-    
-    // Switch UI to Step 2
-    stepAuth.style.display = 'none';
-    stepChoose.style.display = 'block';
-    
-    // Fetch the user's own active session from server
-    try {
-      const res = await fetch(`/api/sessions/${validatedName}`);
-      if (res.ok) {
-        const state = await res.json();
-        if (state) {
-          listCont.innerHTML = '<p style="font-size:13px; color:var(--text-sec); margin-bottom:8px;">Ваша активна сесія:</p>';
-          const b = document.createElement('button');
-          b.className = 'btn btn-ghost';
-          b.style.width = '100%';
-          b.style.justifyContent = 'center';
-          b.textContent = `Приєднатися до '${validatedName}'`;
-          b.onclick = () => {
-            sessionStorage.setItem('activeSessionName', validatedName);
-            modal.style.display = 'none';
-            loadSession(validatedName, false);
-          };
-          listCont.appendChild(b);
-        } else {
-          listCont.innerHTML = '<p style="font-size:13px; color:var(--text-muted);">Немає активних сесій для вашого користувача.</p>';
-        }
-      }
-    } catch(e) {
-      listCont.innerHTML = '<p style="font-size:13px; color:#ff4444;">Помилка підключення до сервера (тільки локальний режим).</p>';
-    }
+    openSessionChooser(name);
   });
 
   input.addEventListener('keydown', e => {
@@ -713,55 +1109,137 @@ async function initSession() {
     err.style.display = 'none';
   });
 
-  btnStart.addEventListener('click', () => {
-    sessionStorage.setItem('activeSessionName', validatedName);
+  async function createNewSession() {
+    if (!modalValidatedUser) return;
+    const customName = newNameInput ? newNameInput.value.trim() : '';
+    try {
+      const res = await fetch(`/api/users/${encodeURIComponent(modalValidatedUser)}/sessions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: customName })
+      });
+      if (res.ok) {
+        const created = await res.json();
+        modal.style.display = 'none';
+        selectSession(modalValidatedUser, created.id, created.name, true);
+        return;
+      }
+    } catch (e) {
+      console.error('Failed to create session on server, using local fallback', e);
+    }
+    // Offline fallback
+    const fallbackId = Date.now().toString(36);
+    const fallbackName = customName || 'Локальна сесія';
     modal.style.display = 'none';
-    // Start a completely new session (overwriting server if it exists)
-    loadSession(validatedName, true);
-  });
+    selectSession(modalValidatedUser, fallbackId, fallbackName, true);
+  }
+
+  btnStart.addEventListener('click', createNewSession);
+  if (newNameInput) {
+    newNameInput.addEventListener('keydown', e => {
+      if (e.key === 'Enter') createNewSession();
+    });
+  }
+
+  if (btnChangeUser) {
+    btnChangeUser.addEventListener('click', () => {
+      stepChoose.style.display = 'none';
+      stepAuth.style.display = 'block';
+      input.value = '';
+      err.style.display = 'none';
+      input.focus();
+    });
+  }
+
+  if (btnCloseModal) {
+    btnCloseModal.addEventListener('click', () => {
+      modal.style.display = 'none';
+    });
+  }
+
+  if (E.btnSessions) {
+    E.btnSessions.addEventListener('click', () => {
+      if (currentUser) {
+        openSessionChooser(currentUser);
+      }
+    });
+  }
+
+  const btnUvfRefresh = eid('btn-uvf-refresh');
+  if (btnUvfRefresh) {
+    btnUvfRefresh.addEventListener('click', () => {
+      loadUvfMatches({ forceRefresh: true, showAll: uvfShowAll });
+    });
+  }
+
+  const btnUvfToggleAll = eid('btn-uvf-toggle-all');
+  if (btnUvfToggleAll) {
+    btnUvfToggleAll.addEventListener('click', () => {
+      loadUvfMatches({ forceRefresh: false, showAll: !uvfShowAll });
+    });
+  }
 }
 
-function loadSession(name, forceReset) {
-  sessionName = name;
-  
+function loadSession(username, sessionId, forceReset) {
+  lastServerStateStr = "";
+
   if (forceReset) {
     resetTimer(true);
     return;
   }
-  
+
   // Try server
-  fetch(`/api/sessions/${sessionName}`)
-    .then(r => r.json())
-    .then(state => {
-      if (state) applyState(state);
-      else loadLocalFallback();
+  fetch(`/api/users/${encodeURIComponent(username)}/sessions/${encodeURIComponent(sessionId)}`)
+    .then(r => {
+      if (!r.ok) return null;
+      return r.json();
+    })
+    .then(session => {
+      if (session && session.name) {
+        currentSessionName = session.name;
+        sessionStorage.setItem('activeSessionName', session.name);
+        updateSessionPill();
+      }
+      if (session && session.state) {
+        applyState(session.state);
+      } else {
+        loadLocalFallback();
+      }
     })
     .catch(() => loadLocalFallback());
 }
 
 function loadLocalFallback() {
-  const raw = localStorage.getItem(`vtimer_${sessionName}`);
+  if (!currentUser || !currentSessionId) return;
+  const raw = localStorage.getItem(`vtimer_${currentUser}_${currentSessionId}`);
   if (raw) {
-    try { applyState(JSON.parse(raw)); } 
-    catch(e) { console.error(e); }
+    try { applyState(JSON.parse(raw)); }
+    catch (e) { console.error(e); }
+  } else {
+    resetTimer(false);
   }
 }
 
 function applyState(state) {
   lastServerStateStr = JSON.stringify(state);
-  isRunning = state.isRunning;
-  startTs = state.startTs;
-  elapsedAtPause = state.elapsedAtPause;
-  curStageIdx = state.curStageIdx;
-  isFinished = state.isFinished;
-  
+  isRunning = !!state.isRunning;
+  startTs = state.startTs ?? null;
+  elapsedAtPause = state.elapsedAtPause ?? 0;
+  curStageIdx = state.curStageIdx ?? 0;
+  isFinished = !!state.isFinished;
+  scheduledStartTs = state.scheduledStartTs ?? null;
+
   restoreUI();
   if (isRunning) {
-    startTimer(false); 
+    startTimer(false);
   } else if (isFinished) {
     handleFinish(false);
+  } else if (scheduledStartTs) {
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    setStatus('scheduled');
   } else {
-    pauseTimer(false); 
+    if (rafId) { cancelAnimationFrame(rafId); rafId = null; }
+    setStatus(elapsedAtPause > 0 ? 'paused' : 'idle');
   }
 }
 
@@ -792,11 +1270,15 @@ function init() {
     btnPlay:        eid('btn-play'),
     btnPlayIcon:    eid('btn-play-icon'),
     btnPlayLabel:   eid('btn-play-label'),
-    btnReset:       eid('btn-reset'),
-    btnDismiss:     eid('btn-dismiss'),
-    dcTotalTime:    eid('dc-total-time'),
-    dcStageTime:    eid('dc-stage-time'),
-    dcStageName:    eid('dc-stage-name'),
+    btnReset:         eid('btn-reset'),
+    btnDismiss:       eid('btn-dismiss'),
+    btnSessions:      eid('btn-sessions'),
+    sessionPillLabel: eid('session-pill-label'),
+    matchStartInput:  eid('match-start-input'),
+    dcTotalTime:      eid('dc-total-time'),
+    dcMatchStartVal:  eid('dc-match-start-val'),
+    dcStageTime:      eid('dc-stage-time'),
+    dcStageName:      eid('dc-stage-name'),
     detailsBadge:   eid('details-badge'),
     detailsTitle:   eid('details-title'),
     detailsVal:     eid('details-countdown-val'),
@@ -814,6 +1296,7 @@ function init() {
   renderList(0);
   updateDetails(0, TOTAL_SEC);
   updateDonutCenter(TOTAL_SEC);
+  updateMatchStartUI(true);
   setStatus('idle');
 
   initTheme();
@@ -821,6 +1304,20 @@ function init() {
 
   // Poll server every 1.5 seconds for cross-browser sync
   setInterval(pollServer, 1500);
+  // Keep device-time match start display fresh and auto-start scheduled timers
+  setInterval(checkClockTick, 1000);
+
+  if (E.matchStartInput) {
+    E.matchStartInput.addEventListener('change', () => {
+      const val = E.matchStartInput.value;
+      if (!val || !val.includes(':')) return;
+      const [h, m] = val.split(':').map(Number);
+      if (!Number.isNaN(h) && !Number.isNaN(m)) {
+        setMatchStartTime(h, m);
+        E.matchStartInput.blur();
+      }
+    });
+  }
 
   E.btnPlay.addEventListener('click', () => {
     if (isFinished) return;
