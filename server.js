@@ -13,7 +13,13 @@ const sessions = {};
 app.use(express.static(__dirname + '/app'));
 
 // Allowed users injected securely via Docker environment variables (or fallback)
-const DEFAULT_ALLOWED_USERS = ['referee', 'referee2', 'warmup', 'mbodnar', 'vgryschuk'];
+const DEFAULT_ALLOWED_USERS = ['referee', 'referee2', 'warmup', 'mbodnar', 'vgryschuk', 'srh'];
+const USER_REFEREE_SURNAMES = {
+  mbodnar: 'боднар',
+  vgryschuk: 'грищук',
+  vgrycshuk: 'грищук',
+  srh: 'пристайко'
+};
 const allowedUsers = process.env.ALLOWED_USERS
   ? process.env.ALLOWED_USERS.split(',').map(u => u.trim().toLowerCase()).filter(Boolean)
   : DEFAULT_ALLOWED_USERS;
@@ -330,33 +336,59 @@ async function enrichMatchDetail(match) {
   }
 }
 
+async function mapWithConcurrency(items, limit, fn) {
+  const results = new Array(items.length);
+  let idx = 0;
+  async function worker() {
+    while (idx < items.length) {
+      const i = idx++;
+      results[i] = await fn(items[i]);
+    }
+  }
+  const workers = Array.from({ length: Math.min(limit, items.length) }, worker);
+  await Promise.all(workers);
+  return results;
+}
+
 app.get('/api/uvf/matches', async (req, res) => {
   try {
     const forceRefresh = req.query.refresh === '1';
     const includeAll = req.query.all === '1';
     const afterMin = parseTimeToMinutes(req.query.after);
+    const reqUser = normalizeUser(req.query.user);
+    const refereeSurname = USER_REFEREE_SURNAMES[reqUser] || '';
 
     const allMatches = await getUvfMatches(forceRefresh);
-    let filtered = allMatches;
-    if (!includeAll && afterMin !== null) {
-      filtered = allMatches.filter(m => m.timeMinutes !== null && m.timeMinutes > afterMin);
+
+    let scopedMatches = allMatches;
+    if (refereeSurname) {
+      // Enrich all matches of the day so we can accurately filter by referee surname
+      const allEnriched = await mapWithConcurrency(allMatches, 8, enrichMatchDetail);
+      scopedMatches = allEnriched.filter(m =>
+        (m.referees || '').toLowerCase().includes(refereeSurname)
+      );
     }
 
-    // Enrich with details from MatchStatistics.aspx (cap concurrent fetches to first 12)
-    const toEnrich = filtered.slice(0, 12);
-    const enriched = await Promise.all(toEnrich.map(enrichMatchDetail));
-    const finalMatches = enriched.concat(filtered.slice(12));
+    const upcomingMatches = afterMin !== null
+      ? scopedMatches.filter(m => m.timeMinutes !== null && m.timeMinutes > afterMin)
+      : scopedMatches;
+
+    let resultMatches = includeAll ? scopedMatches : upcomingMatches;
+
+    // If not already enriched (non-filtered users), enrich the returned matches
+    if (!refereeSurname) {
+      resultMatches = await mapWithConcurrency(resultMatches, 8, enrichMatchDetail);
+    }
 
     res.json({
-      matches: finalMatches,
-      totalToday: allMatches.length,
-      upcomingCount: afterMin !== null
-        ? allMatches.filter(m => m.timeMinutes !== null && m.timeMinutes > afterMin).length
-        : allMatches.length
+      matches: resultMatches,
+      totalToday: scopedMatches.length,
+      upcomingCount: upcomingMatches.length,
+      filteredByReferee: refereeSurname ? true : false
     });
   } catch (e) {
     console.error('Failed to fetch UVF matches:', e.message);
-    res.status(502).json({ error: 'Не вдалося завантажити матчі з UVF', matches: [], totalToday: 0 });
+    res.status(502).json({ error: 'Не вдалося завантажити матчі з UVF', matches: [], totalToday: 0, upcomingCount: 0 });
   }
 });
 

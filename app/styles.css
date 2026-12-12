@@ -1093,6 +1093,18 @@ body::before {
   font-size: 11px;
   color: var(--text-sec);
 }
+.uvf-match-card-warmup {
+  border-color: rgba(82, 183, 136, 0.45);
+  background: rgba(82, 183, 136, 0.08);
+}
+.uvf-match-card-warmup:hover,
+.uvf-match-card-warmup:focus-visible {
+  border-color: #52b788;
+  background: rgba(82, 183, 136, 0.16);
+}
+.uvf-match-time-warmup {
+  background: #52b788;
+}
 
 /* =====================================================
    RESPONSIVE

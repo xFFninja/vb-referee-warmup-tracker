@@ -802,6 +802,73 @@ function describeSessionState(state) {
 let modalValidatedUser = "";
 let uvfShowAll = false;
 
+const OFFICIAL_WARMUP_SEC = 1200; // 20:00
+
+async function startOfficialWarmupSession() {
+  if (!modalValidatedUser) return;
+  const modal = eid('session-modal');
+  const sessionLabel = 'Official Warmup';
+
+  let createdId = Date.now().toString(36);
+  let createdName = sessionLabel;
+
+  try {
+    const res = await fetch(`/api/users/${encodeURIComponent(modalValidatedUser)}/sessions`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: sessionLabel })
+    });
+    if (res.ok) {
+      const created = await res.json();
+      createdId = created.id;
+      createdName = created.name;
+    }
+  } catch (e) {
+    console.error('Failed to create Official Warmup session on server', e);
+  }
+
+  modal.style.display = 'none';
+  currentUser = modalValidatedUser;
+  currentSessionId = createdId;
+  currentSessionName = createdName;
+  sessionStorage.setItem('activeUser', currentUser);
+  sessionStorage.setItem('activeSessionId', currentSessionId);
+  sessionStorage.setItem('activeSessionName', currentSessionName);
+  updateSessionPill();
+
+  resetTimer(false);
+  scheduledStartTs = null;
+  isFinished = false;
+  elapsedAtPause = TOTAL_SEC - OFFICIAL_WARMUP_SEC;
+  startTs = null;
+  restoreUI();
+  startTimer(true);
+}
+
+function buildOfficialWarmupCard() {
+  const card = document.createElement('div');
+  card.className = 'uvf-match-card uvf-match-card-warmup';
+  card.setAttribute('role', 'button');
+  card.setAttribute('tabindex', '0');
+  card.title = 'Запустити нову сесію Official Warmup (таймер 20:00)';
+  card.innerHTML = `
+    <div class="uvf-match-top">
+      <span class="uvf-match-time uvf-match-time-warmup">20:00</span>
+      <span class="uvf-match-comp">Швидкий старт</span>
+    </div>
+    <div class="uvf-match-teams">Official Warmup</div>
+    <div class="uvf-match-refs">Нова сесія · таймер 20 хв (від перевірки висоти сітки)</div>
+  `;
+  card.addEventListener('click', () => startOfficialWarmupSession());
+  card.addEventListener('keydown', e => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      startOfficialWarmupSession();
+    }
+  });
+  return card;
+}
+
 async function startSessionFromUvfMatch(match) {
   if (!modalValidatedUser) return;
   const modal = eid('session-modal');
@@ -853,10 +920,16 @@ async function loadUvfMatches({ forceRefresh = false, showAll = false } = {}) {
 
   uvfShowAll = showAll;
   const nowClock = fmtClock(Date.now());
-  listEl.innerHTML = '<p class="session-empty">Пошук матчів на uvf-web.dataproject.com...</p>';
+  listEl.innerHTML = '';
+  listEl.appendChild(buildOfficialWarmupCard());
+  const loadingMsg = document.createElement('p');
+  loadingMsg.className = 'session-empty';
+  loadingMsg.textContent = 'Пошук матчів на uvf-web.dataproject.com...';
+  listEl.appendChild(loadingMsg);
 
   try {
     const params = new URLSearchParams({ after: nowClock });
+    if (modalValidatedUser) params.set('user', modalValidatedUser);
     if (showAll) params.set('all', '1');
     if (forceRefresh) params.set('refresh', '1');
 
@@ -866,11 +939,18 @@ async function loadUvfMatches({ forceRefresh = false, showAll = false } = {}) {
     const matches = data.matches || [];
     const totalToday = data.totalToday || 0;
     const upcomingCount = data.upcomingCount ?? matches.length;
+    const isPersonal = !!data.filteredByReferee;
 
     if (headingEl) {
-      headingEl.textContent = showAll
-        ? `Всі матчі дня (UVF · ${matches.length})`
-        : `Найближчі матчі (після ${nowClock})`;
+      if (showAll) {
+        headingEl.textContent = isPersonal
+          ? `Ваші матчі дня (UVF · ${matches.length})`
+          : `Всі матчі дня (UVF · ${matches.length})`;
+      } else {
+        headingEl.textContent = isPersonal
+          ? `Ваші матчі (після ${nowClock})`
+          : `Найближчі матчі (після ${nowClock})`;
+      }
     }
 
     if (toggleBtn) {
@@ -885,8 +965,14 @@ async function loadUvfMatches({ forceRefresh = false, showAll = false } = {}) {
     }
 
     listEl.innerHTML = '';
+    listEl.appendChild(buildOfficialWarmupCard());
     if (!matches.length) {
-      listEl.innerHTML = `<p class="session-empty">Немає запланованих матчів після ${escapeHtml(nowClock)}.</p>`;
+      const emptyEl = document.createElement('p');
+      emptyEl.className = 'session-empty';
+      emptyEl.textContent = isPersonal
+        ? `Немає ваших запланованих матчів після ${nowClock}.`
+        : `Немає запланованих матчів після ${nowClock}.`;
+      listEl.appendChild(emptyEl);
       return;
     }
 
@@ -930,7 +1016,13 @@ async function loadUvfMatches({ forceRefresh = false, showAll = false } = {}) {
       listEl.appendChild(card);
     });
   } catch (e) {
-    listEl.innerHTML = '<p class="session-empty" style="color:#ff4444;">Не вдалося завантажити матчі з UVF.</p>';
+    listEl.innerHTML = '';
+    listEl.appendChild(buildOfficialWarmupCard());
+    const errEl = document.createElement('p');
+    errEl.className = 'session-empty';
+    errEl.style.color = '#ff4444';
+    errEl.textContent = 'Не вдалося завантажити матчі з UVF.';
+    listEl.appendChild(errEl);
   }
 }
 
